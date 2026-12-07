@@ -1,9 +1,8 @@
-"""Google Drive as free media hosting for the publishing step.
+"""Google Drive storage and public links for exported media.
 
-Schedulers like Buffer and Metricool take the media as a public URL. Instead
-of depending on each one having its own Google Drive integration linked, the
-pipeline uploads the final file with the official Drive API, grants "anyone
-with the link" read access and hands over the direct-download URL.
+The pipeline can upload a file with the Drive API, grant "anyone with the
+link" read access and return its download URL. For Buffer publishing, upload
+the video directly to Buffer and attach the resulting asset ID.
 
 Uses the official API (not browser automation) because it writes to a real
 account: the API is the path with no risk of tripping anti-bot checks.
@@ -147,8 +146,7 @@ def trash_folder(service, parent_id: str | None, name: str) -> str | None:
 
 def upload_and_publish(cfg: Config, paths: list[Path], folder_name: str | None = None) -> list[dict]:
     """Uploads files to one Drive folder. Files whose suffix is in
-    `drive.public_suffixes` also get a public direct link, ready to pass to
-    the scheduler."""
+    `drive.public_suffixes` also get a public download link."""
     service = get_service(cfg)
     folder_id = get_or_create_folder(service, folder_name or cfg.drive_video_folder)
     results = []
