@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import csv
 import datetime
+import http.client
 import json
+import sys
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 
@@ -26,6 +29,14 @@ Transport = Callable[[str, dict, str], dict]
 
 class BufferError(RuntimeError):
     pass
+
+
+class ReelPublishError(BufferError):
+    def __init__(self, network: str, results: dict, pending: tuple[str, ...], cause: BufferError):
+        super().__init__(f"{network}: {cause}")
+        self.network = network
+        self.results = results
+        self.pending = pending
 
 
 def _http_transport(query: str, variables: dict, token: str) -> dict:
@@ -53,9 +64,20 @@ class BufferClient:
         return self._token
 
     def query(self, query: str, variables: dict | None = None) -> dict:
-        result = self._transport(query, variables or {}, self.token)
-        if "errors" in result:
+        token = self.token
+        try:
+            result = self._transport(query, variables or {}, token)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise BufferError(f"Buffer GraphQL returned HTTP {exc.code}") from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise BufferError(f"Could not read Buffer's GraphQL response: {exc}") from exc
+        if not isinstance(result, dict):
+            raise BufferError("Buffer returned an invalid GraphQL response")
+        if result.get("errors"):
             raise BufferError(f"Buffer API error: {result['errors']}")
+        if not isinstance(result.get("data"), dict):
+            raise BufferError("Buffer returned no GraphQL data")
         return result["data"]
 
     # -- account -----------------------------------------------------------
@@ -82,7 +104,13 @@ class BufferClient:
         return channels
 
     def load_channels(self) -> dict:
-        return json.loads(self.cfg.buffer_channels.read_text(encoding="utf-8"))
+        try:
+            channels = json.loads(self.cfg.buffer_channels.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BufferError(f"Cannot load channels.json. Run `reels-autopublish buffer-channels`: {exc}") from exc
+        if not isinstance(channels, dict):
+            raise BufferError("Invalid channels.json. Run `reels-autopublish buffer-channels`.")
+        return channels
 
     # -- posts -------------------------------------------------------------
 
@@ -122,7 +150,7 @@ class BufferClient:
             "... on MutationError { message } } }",
             {"input": input_obj},
         )
-        return _unwrap(data["createPost"], "createPost")
+        return _unwrap(data.get("createPost"), "createPost")
 
     def edit_post(
         self, post_id: str, due_at: str, text: str, assets: list[dict], metadata: dict | None = None
@@ -150,7 +178,7 @@ class BufferClient:
             "... on MutationError { message } } }",
             {"input": input_obj},
         )
-        return _unwrap(data["editPost"], "editPost")
+        return _unwrap(data.get("editPost"), "editPost")
 
     def delete_post(self, post_id: str) -> None:
         data = self.query(
@@ -201,15 +229,27 @@ class BufferClient:
                              "categoryId": self.cfg.youtube_category_id}},
             ),
         }
-        results: dict = {}
+        if not networks or len(set(networks)) != len(networks):
+            raise BufferError("Select one or more distinct networks")
         for network in networks:
-            assets, metadata = per_network[network]
-            results[network] = self.create_post(
-                channels[network], text, assets, metadata=metadata, due_at=due_at, save_to_draft=save_to_draft
-            )
-        # Drafts never reach an audience; logging them would only add noise.
-        if video_name and not save_to_draft:
-            self.log_publish(video_name, due_at, results)
+            if network not in per_network:
+                raise BufferError(f"Unsupported network: {network}")
+            if not isinstance(channels.get(network), str) or not channels[network].strip():
+                raise BufferError(f"No Buffer channel saved for {network}. Run `reels-autopublish buffer-channels`.")
+
+        results: dict = {}
+        try:
+            for index, network in enumerate(networks):
+                assets, metadata = per_network[network]
+                try:
+                    results[network] = self.create_post(
+                        channels[network], text, assets, metadata=metadata, due_at=due_at, save_to_draft=save_to_draft
+                    )
+                except BufferError as exc:
+                    raise ReelPublishError(network, results, networks[index + 1:], exc) from exc
+        finally:
+            if results and video_name and not save_to_draft:
+                self.log_publish(video_name, due_at, results)
         return results
 
     def publish_carousel(
@@ -261,10 +301,15 @@ class BufferClient:
                     (results.get("youtube") or {}).get("id", ""),
                 ])
         except Exception as exc:  # noqa: BLE001 -- logging is best effort
-            print(f"[warn] could not write {self.cfg.publish_log}: {exc}")
+            print(f"[warn] could not write {self.cfg.publish_log}: {exc}", file=sys.stderr)
 
 
-def _unwrap(result: dict, op: str) -> dict:
+def _unwrap(result: dict | None, op: str) -> dict:
+    if not isinstance(result, dict) or not result.get("__typename"):
+        raise BufferError(f"Buffer returned no result for {op}")
     if result["__typename"] != "PostActionSuccess":
         raise BufferError(f"{op} failed ({result['__typename']}): {result.get('message')}")
-    return result["post"]
+    post = result.get("post")
+    if not isinstance(post, dict) or not post.get("id"):
+        raise BufferError(f"Buffer returned no post ID for {op}")
+    return post

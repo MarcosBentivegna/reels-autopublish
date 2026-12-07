@@ -46,23 +46,33 @@ def cmd_buffer_channels(cfg, args) -> int:
 
 
 def cmd_publish_reel(cfg, args) -> int:
-    from .buffer import BufferClient
+    from .buffer import BufferClient, BufferError, ReelPublishError
 
-    text = Path(args.caption_file).read_text(encoding="utf-8").strip() if args.caption_file else args.caption
-    if not text:
-        print("error: pass --caption or --caption-file", file=sys.stderr)
+    try:
+        text = Path(args.caption_file).read_text(encoding="utf-8").strip() if args.caption_file else args.caption
+        if not text or not text.strip():
+            raise BufferError("pass a non-empty --caption or --caption-file")
+        results = BufferClient(cfg).publish_reel(
+            text=text,
+            video_url=args.video_url,
+            youtube_title=args.title,
+            tiktok_title=args.title,
+            due_at=args.due_at,
+            thumbnail_offset_ms=args.cover_ms,
+            save_to_draft=args.draft,
+            video_name=args.name,
+            networks=tuple(args.networks),
+        )
+    except ReelPublishError as exc:
+        print(json.dumps(exc.results, indent=2))
+        print(f"error: {exc}", file=sys.stderr)
+        if exc.pending:
+            print(f"Not attempted: {', '.join(exc.pending)}", file=sys.stderr)
+        print(f"Check {exc.network} in Buffer before retrying with --networks.", file=sys.stderr)
         return 1
-    results = BufferClient(cfg).publish_reel(
-        text=text,
-        video_url=args.video_url,
-        youtube_title=args.title,
-        tiktok_title=args.title,
-        due_at=args.due_at,
-        thumbnail_offset_ms=args.cover_ms,
-        save_to_draft=args.draft,
-        video_name=args.name,
-        networks=tuple(args.networks),
-    )
+    except (BufferError, OSError, UnicodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(results, indent=2))
     return 0
 

@@ -54,6 +54,18 @@ def test_publish_now_without_due_at(client):
     assert only["mode"] == "shareNow" and "dueAt" not in only
 
 
+@pytest.mark.parametrize("networks, message", [
+    (("instagram", "instagram"), "distinct networks"),
+    (("instagram", "youtube"), "No Buffer channel saved for youtube"),
+])
+def test_publish_validates_every_channel_before_creating_posts(client, cfg, networks, message):
+    c, transport = client
+    cfg.buffer_channels.write_text(json.dumps({"instagram": "ig"}))
+    with pytest.raises(BufferError, match=message):
+        c.publish_reel("c", "u", "t", "t", networks=networks)
+    assert not transport.calls
+
+
 def test_drafts_are_not_logged(client, cfg):
     c, transport = client
     c.publish_reel("c", "u", "t", "t", save_to_draft=True, video_name="v.mp4")

@@ -106,14 +106,17 @@ def check_buffer(cfg: Config, client=None) -> list[Result]:
         return [Result(FAIL, "buffer", f"missing {cfg.buffer_token.name}")]
     if not cfg.buffer_channels.exists():
         return [Result(FAIL, "buffer", "missing channels.json; run `reels-autopublish buffer-channels`")]
-    from .buffer import BufferClient
+    from .buffer import BufferClient, BufferError
 
     client = client or BufferClient(cfg)
+    try:
+        saved = client.load_channels()
+    except BufferError as exc:
+        return [Result(FAIL, "buffer", str(exc))]
     try:
         live = {c["service"]: c["id"] for c in client.list_channels()}
     except Exception as exc:  # noqa: BLE001
         return [Result(FAIL, "buffer", f"auth failed: {str(exc)[:160]}")]
-    saved = client.load_channels()
     mismatched = [svc for svc, cid in saved.items() if live.get(svc) != cid]
     if mismatched:
         return [Result(FAIL, "buffer", f"channel ids changed for {', '.join(mismatched)}; run buffer-channels")]
