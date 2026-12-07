@@ -11,18 +11,24 @@ networks. Metricool stays useful for read-only analytics.
 """
 from __future__ import annotations
 
+import base64
 import csv
 import datetime
 import http.client
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 
 from .config import Config
 
 GRAPHQL_URL = "https://api.buffer.com/graphql"
+UPLOAD_URL = "https://uploads.buffer.com/uploads"
+SINGLE_UPLOAD_LIMIT = 100 * 1024**2
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".webm"}
 
 Transport = Callable[[str, dict, str], dict]
 
@@ -37,6 +43,11 @@ class ReelPublishError(BufferError):
         self.network = network
         self.results = results
         self.pending = pending
+
+
+class _NoUploadRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _http_transport(query: str, variables: dict, token: str) -> dict:
@@ -84,7 +95,10 @@ class BufferClient:
 
     def organization_id(self) -> str:
         data = self.query("query { account { organizations { id name } } }")
-        return data["account"]["organizations"][0]["id"]
+        organizations = (data.get("account") or {}).get("organizations") or []
+        if not organizations:
+            raise BufferError("No Buffer organization found for this API key")
+        return organizations[0]["id"]
 
     def list_channels(self, organization_id: str | None = None) -> list[dict]:
         data = self.query(
@@ -111,6 +125,47 @@ class BufferClient:
         if not isinstance(channels, dict):
             raise BufferError("Invalid channels.json. Run `reels-autopublish buffer-channels`.")
         return channels
+
+    def upload_video(self, path: Path, organization_id: str | None = None) -> str:
+        """Stream a local video to Buffer and return its reusable asset ID."""
+        if path.suffix.lower() not in VIDEO_SUFFIXES:
+            raise BufferError(f"Unsupported video format: {path.name}")
+        if not path.is_file():
+            raise BufferError(f"Video file not found: {path}")
+
+        with path.open("rb") as video:
+            size = os.fstat(video.fileno()).st_size
+            if not 0 < size <= SINGLE_UPLOAD_LIMIT:
+                raise BufferError("Buffer upload requires a non-empty video of up to 100 MiB")
+            metadata = {"filename": path.name, "organizationId": organization_id or self.organization_id()}
+            encoded = ",".join(f"{key} {base64.b64encode(value.encode()).decode()}" for key, value in metadata.items())
+            req = urllib.request.Request(
+                UPLOAD_URL,
+                data=video,
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Tus-Resumable": "1.0.0",
+                    "Content-Type": "application/offset+octet-stream",
+                    "Content-Length": str(size),
+                    "Upload-Length": str(size),
+                    "Upload-Metadata": encoded,
+                },
+                method="POST",
+            )
+            opener = urllib.request.build_opener(_NoUploadRedirect())
+            try:
+                with opener.open(req, timeout=180) as response:
+                    asset = json.load(response)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                detail = " (check the API key's assets:write scope and organization)" if exc.code == 403 else ""
+                raise BufferError(f"Buffer upload returned HTTP {exc.code}{detail}") from exc
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                raise BufferError(f"Could not complete Buffer upload: {exc}") from exc
+
+        if not isinstance(asset, dict) or asset.get("status") != "ready" or not asset.get("id"):
+            raise BufferError("Buffer upload did not return a ready asset ID")
+        return asset["id"]
 
     # -- posts -------------------------------------------------------------
 
@@ -193,7 +248,7 @@ class BufferClient:
     def publish_reel(
         self,
         text: str,
-        video_url: str,
+        video_url: str | None,
         youtube_title: str,
         tiktok_title: str,
         due_at: str | None = None,
@@ -201,20 +256,23 @@ class BufferClient:
         save_to_draft: bool = False,
         video_name: str | None = None,
         networks: tuple[str, ...] = ("instagram", "tiktok", "youtube"),
+        *,
+        asset_id: str | None = None,
     ) -> dict:
-        """One reel to Instagram, TikTok and YouTube Shorts: three createPost
-        calls, because Buffer takes one channel per call.
+        """Create one post per channel with a public video URL or a Buffer asset ID.
 
         Cover frame: `VideoAssetInput.thumbnailUrl` is valid in the schema but
         rejected at runtime ("social networks do not accept custom video
         thumbnail images"). The working option is `metadata.thumbnailOffset`,
         and only for Instagram and TikTok, so the YouTube asset goes without
-        it. YouTube has no Shorts flag in Buffer's schema: it infers a Short
-        from a vertical video under 60 s.
+        it. The YouTube metadata explicitly selects Shorts.
         """
+        if bool(video_url) == bool(asset_id):
+            raise BufferError("Provide exactly one video URL or Buffer asset ID")
         channels = self.load_channels()
-        plain = {"video": {"url": video_url}}
-        with_cover = {"video": {"url": video_url}}
+        source = {"id": asset_id} if asset_id else {"url": video_url}
+        plain = {"video": source}
+        with_cover = {"video": source.copy()}
         if thumbnail_offset_ms is not None:
             with_cover["video"]["metadata"] = {"thumbnailOffset": thumbnail_offset_ms}
 
@@ -225,7 +283,7 @@ class BufferClient:
             # YouTube's own "People & Blogs" id, configurable per account.
             "youtube": (
                 [plain],
-                {"youtube": {"title": youtube_title, "privacy": "public", "madeForKids": False,
+                {"youtube": {"type": "short", "title": youtube_title, "privacy": "public", "madeForKids": False,
                              "categoryId": self.cfg.youtube_category_id}},
             ),
         }

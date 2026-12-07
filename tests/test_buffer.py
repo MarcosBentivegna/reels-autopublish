@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from reels_autopublish.buffer import BufferClient, BufferError
+from reels_autopublish.buffer import SINGLE_UPLOAD_LIMIT, BufferClient, BufferError
 
 
 class FakeTransport:
@@ -110,3 +110,14 @@ def test_token_read_from_secrets(cfg):
     transport = FakeTransport([{"data": {"account": {"organizations": [{"id": "o1", "name": "x"}]}}}])
     assert BufferClient(cfg, transport=transport).organization_id() == "o1"
     assert transport.calls[0][2] == "abc"
+
+
+@pytest.mark.parametrize("size", [0, SINGLE_UPLOAD_LIMIT + 1])
+def test_upload_rejects_bad_size_before_contacting_buffer(client, tmp_path, size):
+    c, transport = client
+    video = tmp_path / "reel.mp4"
+    with video.open("wb") as file:
+        file.truncate(size)
+    with pytest.raises(BufferError, match="up to 100 MiB"):
+        c.upload_video(video)
+    assert not transport.calls

@@ -45,6 +45,18 @@ def cmd_buffer_channels(cfg, args) -> int:
     return 0
 
 
+def cmd_buffer_upload(cfg, args) -> int:
+    from .buffer import BufferClient, BufferError
+
+    try:
+        asset_id = BufferClient(cfg).upload_video(args.video, args.organization_id)
+    except (BufferError, OSError, UnicodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(asset_id)
+    return 0
+
+
 def cmd_publish_reel(cfg, args) -> int:
     from .buffer import BufferClient, BufferError, ReelPublishError
 
@@ -62,6 +74,7 @@ def cmd_publish_reel(cfg, args) -> int:
             save_to_draft=args.draft,
             video_name=args.name,
             networks=tuple(args.networks),
+            asset_id=args.asset_id,
         )
     except ReelPublishError as exc:
         print(json.dumps(exc.results, indent=2))
@@ -114,8 +127,15 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("buffer-channels", help="save the connected Buffer channel ids")
     s.set_defaults(func=cmd_buffer_channels)
 
+    s = sub.add_parser("buffer-upload", help="upload a local video to Buffer and print its asset ID")
+    s.add_argument("video", type=Path)
+    s.add_argument("--organization-id", help="Buffer organization (default: first organization on the API key)")
+    s.set_defaults(func=cmd_buffer_upload)
+
     s = sub.add_parser("publish-reel", help="schedule a reel on Instagram, TikTok and YouTube via Buffer")
-    s.add_argument("--video-url", required=True, help="public URL of the .mp4 (see `upload`)")
+    media = s.add_mutually_exclusive_group(required=True)
+    media.add_argument("--video-url", help="public direct video URL")
+    media.add_argument("--asset-id", help="Buffer video asset ID (see `buffer-upload`)")
     s.add_argument("--title", required=True, help="title for YouTube and TikTok")
     s.add_argument("--caption")
     s.add_argument("--caption-file")
